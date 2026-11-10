@@ -234,3 +234,40 @@ class ServiceTests(IsolatedAsyncioTestCase):
         row = db.db.execute("SELECT status FROM notifications").fetchone()
         self.assertEqual(row["status"], "pending")
         self.assertEqual(len(notifier.rows), 1)
+
+    async def test_mismatched_amounts_are_not_notified_even_if_both_qualify(self):
+        observation, = parse_hotel_coupon_page(HOTEL_PAGE, HOTEL)
+        db = Database(":memory:")
+        self.addCleanup(db.close)
+        db.upsert_hotel(HOTEL, "test")
+        notifier = FakeNotifier()
+
+        for change in ({"amount_yen": 4000}, {"minimum_amount_yen": 8000}):
+            with self.subTest(change=change):
+                changed = replace(observation, coupon=replace(observation.coupon, **change))
+                service = MonitorService(
+                    db, FakeScraper([changed]), notifier, settings(Path("unused"))
+                )
+                await service.scan_hotel_batch(1)
+
+        self.assertEqual(notifier.rows, [])
+        self.assertIsNone(db.db.execute("SELECT status FROM notifications").fetchone())
+
+    async def test_pending_notification_waits_until_changed_amount_is_reverified(self):
+        observation, = parse_hotel_coupon_page(HOTEL_PAGE, HOTEL)
+        db = Database(":memory:")
+        self.addCleanup(db.close)
+        config = replace(settings(Path("unused")), topic="test")
+        scraper, notifier = FakeScraper([observation]), FakeNotifier()
+        service = MonitorService(db, scraper, notifier, config)
+        db.upsert_discovery(observation)
+        await service._verify_candidate(observation)
+
+        changed = replace(observation, coupon=replace(observation.coupon, amount_yen=4000))
+        db.upsert_discovery(changed)
+        await service.deliver_pending()
+        self.assertEqual(notifier.rows, [])
+
+        await service.scan_new_arrivals()
+        self.assertEqual(len(notifier.rows), 1)
+        self.assertEqual(notifier.rows[0]["amount_yen"], 5000)
