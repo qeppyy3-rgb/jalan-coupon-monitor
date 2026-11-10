@@ -110,9 +110,16 @@ class MonitorService:
         detail = coupon if coupon.detail_verified else await self.scraper.detail(coupon)
         if detail.coupon_id != coupon.coupon_id:
             raise ValueError(f"一覧と詳細のCOU IDが一致しません: {coupon.coupon_id}")
+        if (
+            not detail.detail_verified
+            or detail.amount_yen != coupon.amount_yen
+            or detail.minimum_kind != coupon.minimum_kind
+            or detail.minimum_amount_yen != coupon.minimum_amount_yen
+        ):
+            logger.warning("一覧と詳細の金額条件を照合できないため通知を保留: %s", coupon.coupon_id)
+            return
         self.db.upsert_verified_coupon(detail)
-        if qualifies(detail, self.settings):
-            self.db.queue_notification(detail.coupon_id)
+        self.db.queue_notification(detail.coupon_id)
 
     async def deliver_pending(self) -> None:
         for row in self.db.pending_notifications():

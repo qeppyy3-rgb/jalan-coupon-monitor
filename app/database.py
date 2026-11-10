@@ -313,6 +313,7 @@ class Database:
                LEFT JOIN coupon_hotels ch ON ch.coupon_id = c.coupon_id AND ch.active = 1
                LEFT JOIN hotels h ON h.hotel_id = ch.hotel_id
                WHERE n.status IN ('pending', 'failed')
+               AND c.detail_verified = 1
                AND (n.next_attempt_at IS NULL OR n.next_attempt_at <= ?)
                GROUP BY c.coupon_id ORDER BY n.created_at""",
             (now_iso(),),
