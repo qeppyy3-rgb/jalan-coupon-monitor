@@ -1,0 +1,21 @@
+name: jalan-coupon-monitor
+services:
+  coupon-watcher:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      COUPON_DB_PATH: /data/coupons.sqlite3
+    init: true
+    restart: unless-stopped
+    command: ["python", "-m", "app.cli", "watch"]
+    volumes:
+      - coupon-state:/data
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  coupon-state:
