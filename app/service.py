@@ -11,6 +11,7 @@ from app.database import Database, now_iso
 from app.domain import MINIMUM_AMOUNT, Coupon, Observation
 from app.http_client import AccessPolicyError, FetchError
 from app.notifier import NtfyNotifier
+from app.price_sync import apply_price_rows, fetch_price_rows
 from app.scraper import CouponScraper
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,19 @@ def qualifies(coupon: Coupon, settings: Settings) -> bool:
         and coupon.amount_yen >= settings.minimum_discount_yen
         and coupon.discount_rate >= settings.minimum_discount_rate
     )
+
+
+def excluded_title(coupon: Coupon, settings: Settings) -> bool:
+    title = coupon.title.lower()
+    return any(word.lower() in title for word in settings.exclude_title_words)
+
+
+def price_reference(coupon: Coupon, hotel_price: int | None) -> int | None:
+    """What the coupon is really measured against: a stay costs at least the
+    hotel's lowest price, and at least the coupon's own minimum spend."""
+    if hotel_price is None:
+        return None
+    return max(hotel_price, coupon.minimum_amount_yen or 0)
 
 
 class MonitorService:
@@ -105,7 +119,16 @@ class MonitorService:
 
     async def _verify_candidate(self, observation: Observation) -> None:
         coupon = observation.coupon
-        if not qualifies(coupon, self.settings) or not self.db.needs_notification(coupon.coupon_id):
+        if not qualifies(coupon, self.settings) or excluded_title(coupon, self.settings):
+            return
+        reference_price, reference_hotel = None, None
+        if self.settings.price_database_url:
+            hotel = observation.hotel
+            reference_price = price_reference(coupon, self.db.hotel_price(hotel.hotel_id) if hotel else None)
+            if reference_price is None or coupon.amount_yen / reference_price < self.settings.min_price_rate:
+                return
+            reference_hotel = hotel.name
+        if not self.db.needs_notification(coupon.coupon_id):
             return
         detail = coupon if coupon.detail_verified else await self.scraper.detail(coupon)
         if detail.coupon_id != coupon.coupon_id:
@@ -119,7 +142,7 @@ class MonitorService:
             logger.warning("一覧と詳細の金額条件を照合できないため通知を保留: %s", coupon.coupon_id)
             return
         self.db.upsert_verified_coupon(detail)
-        self.db.queue_notification(detail.coupon_id)
+        self.db.queue_notification(detail.coupon_id, reference_price, reference_hotel)
 
     async def deliver_pending(self) -> None:
         for row in self.db.pending_notifications():
@@ -138,6 +161,22 @@ class MonitorService:
             else:
                 self.db.mark_notification_logged(row["coupon_id"])
 
+    async def sync_prices(self) -> dict[str, int]:
+        rows = await asyncio.to_thread(fetch_price_rows, self.settings.price_database_url)
+        result = apply_price_rows(self.db, rows)
+        self.db.set_scan_state("price_sync_last_success", now_iso())
+        logger.info("料金監視から同期: 新規宿%d件, 最安値%d件", result["hotels_added"], result["hotels_priced"])
+        return result
+
+    def price_sync_due(self) -> bool:
+        if not self.settings.price_database_url:
+            return False
+        last = self.db.get_scan_state("price_sync_last_success")
+        if not last:
+            return True
+        elapsed = datetime.now(UTC) - datetime.fromisoformat(last)
+        return elapsed.total_seconds() >= self.settings.price_sync_interval_seconds
+
     def new_arrivals_due(self) -> bool:
         last = self.db.get_scan_state("new_arrivals_last_success")
         if not last:
@@ -151,6 +190,11 @@ class MonitorService:
             logger.warning("停止中だった%d宿を再試行待ちに戻しました", interrupted)
         while True:
             try:
+                if self.price_sync_due():
+                    try:
+                        await self.sync_prices()
+                    except Exception:
+                        logger.exception("料金監視からの同期に失敗。前回の最安値で続行します")
                 if self.settings.new_arrivals_enabled and self.new_arrivals_due():
                     try:
                         await self.scan_new_arrivals()

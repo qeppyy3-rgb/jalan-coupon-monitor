@@ -60,6 +60,10 @@ CREATE TABLE IF NOT EXISTS notifications (
     attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, last_attempt_at TEXT,
     notified_at TEXT, next_attempt_at TEXT, last_error TEXT
 );
+CREATE TABLE IF NOT EXISTS hotel_prices (
+    hotel_id TEXT PRIMARY KEY, min_price INTEGER NOT NULL,
+    checked_at TEXT NOT NULL, synced_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS scan_state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS unresolved_campaigns (
     hotel_id TEXT NOT NULL REFERENCES hotels(hotel_id),
@@ -84,6 +88,14 @@ class Database:
         self.db.execute("PRAGMA busy_timeout=30000")
         if not read_only:
             self.db.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(notifications)")}
+        for name, kind in (("reference_price", "INTEGER"), ("reference_hotel", "TEXT")):
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE notifications ADD COLUMN {name} {kind}")
+        self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -298,16 +310,38 @@ class Database:
         row = self.db.execute("SELECT status FROM notifications WHERE coupon_id = ?", (coupon_id,)).fetchone()
         return row is None or row["status"] != "sent"
 
-    def queue_notification(self, coupon_id: str) -> None:
+    def queue_notification(
+        self, coupon_id: str, reference_price: int | None = None, reference_hotel: str | None = None,
+    ) -> None:
         with self.transaction() as db:
             db.execute(
-                "INSERT OR IGNORE INTO notifications (coupon_id, status, created_at) VALUES (?, 'pending', ?)",
-                (coupon_id, now_iso()),
+                """INSERT INTO notifications (coupon_id, status, created_at, reference_price, reference_hotel)
+                   VALUES (?, 'pending', ?, ?, ?)
+                   ON CONFLICT (coupon_id) DO UPDATE SET
+                   reference_price = excluded.reference_price, reference_hotel = excluded.reference_hotel
+                   WHERE notifications.status != 'sent'""",
+                (coupon_id, now_iso(), reference_price, reference_hotel),
             )
+
+    def hotel_price(self, hotel_id: str) -> int | None:
+        row = self.db.execute("SELECT min_price FROM hotel_prices WHERE hotel_id = ?", (hotel_id,)).fetchone()
+        return int(row["min_price"]) if row else None
+
+    def hotel_ids(self) -> set[str]:
+        return {row["hotel_id"] for row in self.db.execute("SELECT hotel_id FROM hotels")}
+
+    def replace_hotel_prices(self, prices: Iterable[tuple[str, int, str]]) -> int:
+        now = now_iso()
+        rows = [(hotel_id, price, checked_at, now) for hotel_id, price, checked_at in prices]
+        with self.transaction(immediate=True) as db:
+            db.execute("DELETE FROM hotel_prices")
+            db.executemany("INSERT INTO hotel_prices VALUES (?, ?, ?, ?)", rows)
+        return len(rows)
 
     def pending_notifications(self) -> list[sqlite3.Row]:
         return self.db.execute(
             """SELECT c.*, n.status AS notification_status, n.attempts AS notification_attempts,
+               n.reference_price, n.reference_hotel,
                GROUP_CONCAT(h.name, ' / ') AS hotel_names, COUNT(h.hotel_id) AS hotel_count
                FROM notifications n JOIN coupons c USING (coupon_id)
                LEFT JOIN coupon_hotels ch ON ch.coupon_id = c.coupon_id AND ch.active = 1

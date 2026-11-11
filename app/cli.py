@@ -80,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status")
     commands.add_parser("campaigns", help="CAMを代替キーにした掲載を表示")
     commands.add_parser("test-ntfy")
+    commands.add_parser("sync-prices", help="料金監視DBから宿と最安値を読み取り同期")
     return parser
 
 
@@ -108,6 +109,12 @@ def main() -> int:
                         with Path(args.file).open(encoding="utf-8-sig", newline="") as stream:
                             count = db.import_hotels(csv_rows(stream))
                     print(f"宿マスターへ{count}件を取り込みました")
+                    return 0
+                if args.command == "sync-prices":
+                    if not settings.price_database_url:
+                        raise ValueError("PRICE_DATABASE_URL を設定してください")
+                    from app.price_sync import sync_prices
+                    print(json.dumps(sync_prices(db, settings.price_database_url), ensure_ascii=False))
                     return 0
                 if args.command == "status":
                     print(json.dumps(db.progress(), ensure_ascii=False, indent=2))

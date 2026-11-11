@@ -37,6 +37,12 @@ class Settings:
     topic: str
     server_url: str
     token: str = field(repr=False)
+    # Optional read-only link to jalan-price-watcher's Postgres. When set, a
+    # coupon must also be worth min_price_rate of the hotel's real lowest price.
+    price_database_url: str = field(default="", repr=False)
+    min_price_rate: float = 0.30
+    price_sync_interval_seconds: int = 3600
+    exclude_title_words: tuple[str, ...] = ("ダミー", "テスト", "test", "dummy")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -63,6 +69,14 @@ class Settings:
             topic=os.getenv("COUPON_NTFY_TOPIC", "").strip(),
             server_url=os.getenv("NTFY_SERVER_URL", "https://ntfy.sh").rstrip("/"),
             token=os.getenv("COUPON_NTFY_TOKEN", ""),
+            price_database_url=os.getenv("PRICE_DATABASE_URL", "").strip(),
+            min_price_rate=float(os.getenv("COUPON_MIN_PRICE_RATE", "0.30")),
+            price_sync_interval_seconds=int(os.getenv("COUPON_PRICE_SYNC_INTERVAL_SECONDS", "3600")),
+            exclude_title_words=tuple(
+                word.strip() for word in os.getenv(
+                    "COUPON_EXCLUDE_TITLE_WORDS", "ダミー,テスト,test,dummy"
+                ).split(",") if word.strip()
+            ),
         )
         if settings.minimum_discount_yen < 0:
             raise ValueError("COUPON_MIN_DISCOUNT_YEN は0以上で指定してください")
@@ -76,9 +90,12 @@ class Settings:
             settings.batch_pause_seconds,
             settings.cycle_pause_seconds,
             settings.new_arrivals_interval_seconds,
+            settings.price_sync_interval_seconds,
         )
         if any(value <= 0 for value in positive):
             raise ValueError("件数・時間・再試行回数は1以上で指定してください")
+        if not 0 <= settings.min_price_rate <= 1:
+            raise ValueError("COUPON_MIN_PRICE_RATE は0〜1で指定してください")
         if min(settings.request_delay_seconds, settings.request_jitter_seconds) < 0:
             raise ValueError("アクセス間隔は0以上で指定してください")
         if not settings.user_agent:

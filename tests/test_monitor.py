@@ -8,6 +8,7 @@ from app.config import Settings
 from app.database import Database
 from app.domain import MINIMUM_AMOUNT, MINIMUM_NONE, MINIMUM_UNKNOWN, Hotel, Observation
 from app.parsers import parse_coupon_detail, parse_hotel_coupon_page, parse_minimum, parse_new_arrivals_page
+from app.price_sync import apply_price_rows
 from app.service import MonitorService, qualifies
 from app.scraper import CouponScraper, HotelCoupons
 
@@ -271,3 +272,60 @@ class ServiceTests(IsolatedAsyncioTestCase):
         await service.scan_new_arrivals()
         self.assertEqual(len(notifier.rows), 1)
         self.assertEqual(notifier.rows[0]["amount_yen"], 5000)
+
+
+class RealPriceRuleTest(IsolatedAsyncioTestCase):
+    def priced_service(self, hotel_price: int | None, observation=None):
+        observation = observation or parse_hotel_coupon_page(HOTEL_PAGE, HOTEL)[0]
+        db = Database(":memory:")
+        self.addCleanup(db.close)
+        db.upsert_hotel(HOTEL, "test")
+        if hotel_price is not None:
+            db.replace_hotel_prices([(HOTEL.hotel_id, hotel_price, "2026-11-11T00:00:00+00:00")])
+        config = replace(settings(Path("unused")), topic="test", price_database_url="postgresql://unused")
+        notifier = FakeNotifier()
+        return MonitorService(db, FakeScraper([observation]), notifier, config), notifier
+
+    async def test_coupon_worth_enough_of_real_price_is_notified_with_reference(self):
+        service, notifier = self.priced_service(10000)
+        await service.scan_hotel_batch(1)
+        self.assertEqual(len(notifier.rows), 1)
+        self.assertEqual(notifier.rows[0]["reference_price"], 10000)
+        self.assertEqual(notifier.rows[0]["reference_hotel"], HOTEL.name)
+
+    async def test_coupon_small_against_real_price_is_not_notified(self):
+        # 5,000 off a 30,000 stay is 17%, below the 30% default even though 5,000/6,000 passes.
+        service, notifier = self.priced_service(30000)
+        await service.scan_hotel_batch(1)
+        self.assertEqual(notifier.rows, [])
+
+    async def test_minimum_spend_is_used_when_higher_than_hotel_price(self):
+        # Hotel price 4,000 but the coupon needs 6,000 spend: 5,000/6,000 = 83%.
+        service, notifier = self.priced_service(4000)
+        await service.scan_hotel_batch(1)
+        self.assertEqual(notifier.rows[0]["reference_price"], 6000)
+
+    async def test_unknown_hotel_price_holds_the_coupon(self):
+        service, notifier = self.priced_service(None)
+        await service.scan_hotel_batch(1)
+        self.assertEqual(notifier.rows, [])
+
+    async def test_dummy_titles_are_never_notified(self):
+        observation = parse_hotel_coupon_page(HOTEL_PAGE, HOTEL)[0]
+        dummy = replace(observation, coupon=replace(observation.coupon, title="ダミー"))
+        service, notifier = self.priced_service(10000, dummy)
+        await service.scan_hotel_batch(1)
+        self.assertEqual(notifier.rows, [])
+
+    def test_price_rows_add_new_hotels_and_replace_prices(self):
+        db = Database(":memory:")
+        self.addCleanup(db.close)
+        db.upsert_hotel(HOTEL, "test")
+        result = apply_price_rows(db, [
+            (HOTEL.hotel_id, HOTEL.name, HOTEL.url, None, None, 12000, "2026-11-11T00:00:00+00:00"),
+            ("399999", "新しい宿", "https://www.jalan.net/yad399999/", "東京都", None, None, None),
+        ])
+        self.assertEqual(result, {"hotels_added": 1, "hotels_priced": 1})
+        self.assertEqual(db.hotel_price(HOTEL.hotel_id), 12000)
+        self.assertIsNone(db.hotel_price("399999"))
+        self.assertEqual(len(db.hotel_ids()), 2)
